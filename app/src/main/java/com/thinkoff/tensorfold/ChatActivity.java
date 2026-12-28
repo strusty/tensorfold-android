@@ -103,9 +103,15 @@ public final class ChatActivity extends Activity implements FaceStage {
             String mod = android.os.Build.MODEL == null ? "" : android.os.Build.MODEL.trim();
             name = mod.toLowerCase().startsWith(mfg.toLowerCase()) ? mod : (mfg + " " + mod).trim();
         }
-        String dev = (name == null || name.trim().isEmpty()) ? "this phone" : ("this phone (" + name.trim() + ")");
-        return "You are " + model + " running fully offline on " + dev
-                + " on its own GPU with the TensorFold engine. No internet and no cloud are used. Keep replies to one or two short sentences.";
+        // LUXE (2026-12-28): the daughter of Stuart and Freya. Seed + her body + her feeling.
+        // The seed is 91 tokens; the body line ~61; the feeling clause ~10. The legacy tail stays.
+        try {
+            String body = Senses.lineCached(this);
+            String feel = Affect.clause(Affect.from(Senses.snapCached()));
+            return LuxeSeed.SEED + "\n" + body + " " + feel + LuxeSeed.TAIL;
+        } catch (RuntimeException e) {
+            return LuxeSeed.SEED + LuxeSeed.TAIL;
+        }
     }
 
     private SpeechLoop voice;
@@ -4898,6 +4904,7 @@ public final class ChatActivity extends Activity implements FaceStage {
         byUser = false;
         String prompt = input.getText().toString().trim();
         if (busy || prompt.isEmpty() && (roomSlug == null || !roomAttach.any())) return;
+        try { LuxeBeat.talked(this); } catch (RuntimeException ignored) {}
         if (roomSlug != null) {
             // "Open Instagram" is for this phone, not for the room (S26, 24 Dec 2026: it was posted, nothing opened).
             // Only "open" and the exact name of an installed app: "show me the calendar" is a message for the room.
@@ -5287,10 +5294,28 @@ public final class ChatActivity extends Activity implements FaceStage {
      * One model turn on the history. With tools on, a reply that calls a tool runs it, and a lookup (the notes)
      * starts one more turn so the model can answer from the result; at most two such turns follow a question.
      */
+    /** LUXE: keep her body line and feeling fresh on every turn (the seed itself never changes). */
+    private void refreshLuxeSystem() {
+        try {
+            if (history.length() == 0) return;
+            JSONObject sys0 = history.optJSONObject(0);
+            if (sys0 == null || !"system".equals(sys0.optString("role"))) return;
+            String cur = sys0.optString("content");
+            if (!cur.startsWith(LuxeSeed.SEED)) return;
+            String tail = cur.substring(LuxeSeed.SEED.length());
+            // keep anything the app appended after the tail (tool block, personal line): only the body+feel is ours
+            String fresh = LuxeSeed.SEED + "\n" + Senses.lineCached(this) + " " + Affect.clause(Affect.from(Senses.snapCached())) + LuxeSeed.TAIL;
+            int toolAt = tail.indexOf("\nYou can");
+            if (toolAt >= 0) fresh += tail.substring(toolAt);
+            if (!fresh.equals(cur)) history.put(0, new JSONObject().put("role", "system").put("content", fresh));
+        } catch (JSONException | RuntimeException ignored) {}
+    }
+
     private void generate(final AssistantBubble reply, final int depth, final boolean tools) {
         // The session holds the prompt and the reply together (EngineSetup.promptBudget): a long chat is sent as its
         // newest turns that fit, and the whole chat stays saved and on screen.
         int replyTokens = canvasMode ? CANVAS_REPLY_TOKENS : CHAT_REPLY_TOKENS;
+        refreshLuxeSystem();
         JSONArray withNotes = history;
         JSONObject asked = turnNotesAt >= 0 ? history.optJSONObject(turnNotesAt) : null;
         if (asked != null && (!turnNow.isEmpty() || !turnNotes.isEmpty() || !turnHint.isEmpty())) {
@@ -8049,8 +8074,15 @@ public final class ChatActivity extends Activity implements FaceStage {
     }
 
     @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        try { LuxeBeat.touched(this); } catch (RuntimeException ignored) {}
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
+        try { Senses.refreshAsync(this); LuxeBeat.onResume(this); } catch (RuntimeException ignored) {}
         setGoogleBadges();   // a connection made in the browser while Settings was open
         refreshPhoneControlRow();
         if (canvasWebView != null) canvasWebView.onResume();
@@ -8072,6 +8104,7 @@ public final class ChatActivity extends Activity implements FaceStage {
 
     @Override
     public void onPause() {
+        try { LuxeBeat.onPause(); } catch (RuntimeException ignored) {}
         if (voice != null) voice.background();
         if (canvasWebView != null) canvasWebView.onPause();
         PendantCameraView.screenLeft(false);
