@@ -5303,10 +5303,11 @@ public final class ChatActivity extends Activity implements FaceStage {
             String cur = sys0.optString("content");
             if (!cur.startsWith(LuxeSeed.SEED)) return;
             String tail = cur.substring(LuxeSeed.SEED.length());
-            // keep anything the app appended after the tail (tool block, personal line): only the body+feel is ours
-            String fresh = LuxeSeed.SEED + "\n" + Senses.lineCached(this) + " " + Affect.clause(Affect.from(Senses.snapCached())) + LuxeSeed.TAIL;
-            int toolAt = tail.indexOf("\nYou can");
-            if (toolAt >= 0) fresh += tail.substring(toolAt);
+            // Everything the app appended after the legacy tail (personal line, model-list instructions, the tool block
+            // that starts "Today is ...") is kept: it begins right after LuxeSeed.TAIL, which ends the part owned here.
+            int after = tail.indexOf(LuxeSeed.TAIL);
+            String rest = after >= 0 ? tail.substring(after + LuxeSeed.TAIL.length()) : "";
+            String fresh = LuxeSeed.SEED + "\n" + Senses.lineCached(this) + " " + Affect.clause(Affect.from(Senses.snapCached())) + LuxeSeed.TAIL + rest;
             if (!fresh.equals(cur)) history.put(0, new JSONObject().put("role", "system").put("content", fresh));
         } catch (JSONException | RuntimeException ignored) {}
     }
