@@ -117,7 +117,7 @@ android {
             dimension 'channel'
             buildConfigField 'boolean', 'PENDANT_REMOTE', 'true'
             applicationId 'tech.dreamgirl.localai'
-            versionNameSuffix '-dgt2'
+            versionNameSuffix '-dgt3'
             manifestPlaceholders = [appLabel: 'Dreamgirl Local AI']
         }
     }
