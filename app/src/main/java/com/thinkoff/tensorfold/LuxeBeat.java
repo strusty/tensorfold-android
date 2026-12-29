@@ -107,7 +107,7 @@ final class LuxeBeat {
                 // The engine's callback carries the whole text so far, not an increment.
                 out.setLength(0);
                 out.append(new String(delta, java.nio.charset.StandardCharsets.UTF_8));
-            }, null);
+            });
             if (!ran) { Log.i("TensorFold", "luxe beat skipped: engine busy"); return; }
             String line = out.toString().trim().replaceAll("\\s+", " ");
             if (line.isEmpty()) return;

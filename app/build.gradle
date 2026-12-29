@@ -44,6 +44,7 @@ android {
         // A debug build that locks as a public one does (-PTF_PREMIUM_REAL=1), to see the free day end.
         buildConfigField 'boolean', 'PREMIUM_REAL', (project.findProperty('TF_PREMIUM_REAL') == '1').toString()
         targetSdk 36
+        manifestPlaceholders = [appLabel: 'LocalFrontier']
         versionCode 81
         // The mark shows in Settings and in Play Console: such a build must never be promoted to production.
         versionName '0.8' + (bridgesFree == '1' ? '-test' : '')
@@ -110,8 +111,19 @@ android {
             buildConfigField 'boolean', 'PENDANT_REMOTE', 'true'
             applicationId 'com.thinkoff.tensorfold'
         }
+        // Dreamgirl Technologies' own build (private use, Galaxy S26 Ultra): its own id so it installs beside the
+        // published app and keeps its own model folder; its own name (the published app's name is not ours to use).
+        dgt {
+            dimension 'channel'
+            buildConfigField 'boolean', 'PENDANT_REMOTE', 'true'
+            applicationId 'tech.dreamgirl.localai'
+            versionNameSuffix '-dgt2'
+            manifestPlaceholders = [appLabel: 'Dreamgirl Local AI']
+        }
     }
     sourceSets {
+        dgt.java.srcDirs += ['src/nocontrol/java', 'src/github/java']
+        dgt.manifest.srcFile 'src/github/AndroidManifest.xml'
         github.java.srcDirs += 'src/nocontrol/java'
         play.java.srcDirs += 'src/nocontrol/java'
         // src/nocontrol and src/nogroup hold the empty stand-ins for parts that are not in this release.
