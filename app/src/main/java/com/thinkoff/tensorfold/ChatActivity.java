@@ -5423,6 +5423,15 @@ public final class ChatActivity extends Activity implements FaceStage {
      */
     /** LUXE: keep her body line and feeling fresh on every turn (the seed itself never changes). */
     private void refreshLuxeSystem() {
+        refreshLuxeSystem(false);
+    }
+
+    /**
+     * @param withTools the turn being sent has the phone's tools: a chat created while the tool block was being lost
+     *                  (0.7.3-dgt1/0.8-dgt2) has no "Today is ..." block in its system message; put one back. The
+     *                  normal call passes false so a chat with tools turned off in Settings does not gain one.
+     */
+    private void refreshLuxeSystem(boolean withTools) {
         try {
             if (history.length() == 0) return;
             JSONObject sys0 = history.optJSONObject(0);
@@ -5434,6 +5443,8 @@ public final class ChatActivity extends Activity implements FaceStage {
             // that starts "Today is ...") is kept: it begins right after LuxeSeed.TAIL, which ends the part owned here.
             int after = tail.indexOf(LuxeSeed.TAIL);
             String rest = after >= 0 ? tail.substring(after + LuxeSeed.TAIL.length()) : "";
+            // A chat whose first message was written by a build that dropped the tool block has none: restore it.
+            if (withTools && !rest.contains(AgentTools.LIST_HEAD)) rest = rest + "\n" + toolBlock();
             String fresh = LuxeSeed.SEED + "\n" + Senses.lineCached(this) + " " + Affect.clause(Affect.from(Senses.snapCached())) + LuxeSeed.TAIL + rest;
             if (!fresh.equals(cur)) history.put(0, new JSONObject().put("role", "system").put("content", fresh));
         } catch (JSONException | RuntimeException ignored) {}
@@ -5443,7 +5454,7 @@ public final class ChatActivity extends Activity implements FaceStage {
         // The session holds the prompt and the reply together (EngineSetup.promptBudget): a long chat is sent as its
         // newest turns that fit, and the whole chat stays saved and on screen.
         int replyTokens = canvasMode ? CANVAS_REPLY_TOKENS : CHAT_REPLY_TOKENS;
-        refreshLuxeSystem();
+        refreshLuxeSystem(tools);
         JSONArray withNotes = history;
         JSONObject asked = turnNotesAt >= 0 ? history.optJSONObject(turnNotesAt) : null;
         if (asked != null && (!turnNow.isEmpty() || !turnNotes.isEmpty() || !turnHint.isEmpty())) {
