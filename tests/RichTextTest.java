@@ -32,6 +32,11 @@ public final class RichTextTest {
         check(RichText.parse("a ``` b").text.equals("a "), "open fence line hidden");
         check(RichText.parse("2 * 3 ** 4").text.equals("2 * 3 ** 4"), "lone stars kept");
         check(RichText.parse("").text.isEmpty(), "empty");
+        // A shell command's block: one code block under its label, nothing in it coloured as code.
+        RichText term = RichText.parse("Looking.\n```terminal\n$ ls -l \"my file\"\ntotal 42 // not a comment\n```\nexit 0 (12 ms)");
+        check(term.text.equals("Looking.\nterminal\n$ ls -l \"my file\"\ntotal 42 // not a comment\nexit 0 (12 ms)"), term.text);
+        check(has(term, RichText.Kind.LABEL, "terminal") && has(term, RichText.Kind.CODE_BLOCK, "$ ls -l \"my file\"\ntotal 42 // not a comment"), "terminal block");
+        check(term.runs.size() == 2, "terminal output is not coloured: " + term.runs);
         for (RichText.Run r : a.runs) check(r.start >= 0 && r.end <= a.text.length() && r.start <= r.end, "range " + r);
         // Each Turkish İ moved the end of the script by one, past the end of the code (the app closed).
         String page = "```html\n<h1>" + "İ".repeat(14) + "</h1>\n<script>\nlet x = 1;\n</script>\n<p>y</p>\n```";

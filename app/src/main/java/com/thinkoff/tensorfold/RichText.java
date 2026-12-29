@@ -129,6 +129,8 @@ final class RichText {
     private static boolean word(String s, int i) { return i >= 0 && i < s.length() && Character.isLetterOrDigit(s.charAt(i)); }
 
     private static void highlight(String code, int base, String lang, List<Run> runs) {
+        // What a shell command printed (ShellCore.transcript): fixed-width like code, but it is not code to colour.
+        if (lang.equals("terminal")) return;
         boolean markup = lang.equals("html") || lang.equals("htm") || lang.equals("xml") || lang.equals("svg")
                 || (lang.isEmpty() && code.trim().startsWith("<"));
         if (!markup) { script(code, 0, code.length(), base, lang.equals("css"), runs); return; }

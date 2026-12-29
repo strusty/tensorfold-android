@@ -37,6 +37,9 @@ ANDROID_JAR="${ANDROID_JAR:-$(ls -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}"
   app/src/main/java/com/thinkoff/tensorfold/LostLink.java tests/LostLinkTest.java \
   app/src/main/java/com/thinkoff/tensorfold/EngineBridge.java app/src/main/java/com/thinkoff/tensorfold/EngineRuns.java tests/EngineRunsTest.java \
   app/src/main/java/com/thinkoff/tensorfold/SystemText.java tests/SystemTextTest.java \
+  app/src/main/java/com/thinkoff/tensorfold/ShellCore.java tests/ShellCoreTest.java \
+  app/src/main/java/com/thinkoff/tensorfold/SlashCommands.java tests/SlashCommandsTest.java \
+  app/src/main/java/com/thinkoff/tensorfold/SshCore.java tests/SshCoreTest.java \
   app/src/main/java/com/thinkoff/tensorfold/Sketch.java app/src/main/java/com/thinkoff/tensorfold/StoryPath.java tests/SketchTest.java app/src/main/java/com/thinkoff/tensorfold/PremiumText.java tests/PremiumTextTest.java app/src/main/java/com/thinkoff/tensorfold/BridgesCore.java app/src/main/java/com/thinkoff/tensorfold/SlackCore.java app/src/main/java/com/thinkoff/tensorfold/BridgeDay.java tests/BridgeDayTest.java app/src/main/java/com/thinkoff/tensorfold/GmailCore.java tests/GmailCoreTest.java app/src/main/java/com/thinkoff/tensorfold/OutlookCore.java tests/OutlookCoreTest.java app/src/main/java/com/thinkoff/tensorfold/FingerDraw.java \
   app/src/main/java/com/thinkoff/tensorfold/CalendarCore.java app/src/main/java/com/thinkoff/tensorfold/DriveCore.java \
   app/src/main/java/com/thinkoff/tensorfold/GoogleText.java tests/CalendarCoreTest.java tests/DriveCoreTest.java \
@@ -84,6 +87,17 @@ ANDROID_JAR="${ANDROID_JAR:-$(ls -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 "${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir" com.thinkoff.tensorfold.StartCrashTest
 "${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir" com.thinkoff.tensorfold.ConnectHttpTest
 "${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir" com.thinkoff.tensorfold.SignInWaitTest
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir" com.thinkoff.tensorfold.ShellCoreTest
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir" com.thinkoff.tensorfold.SlashCommandsTest
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir" com.thinkoff.tensorfold.SshCoreTest
+# The tool-call parser. AgentTools names Android and the other tools' classes, which the parser never reaches: they
+# are found on the source path (the GitHub edition's stand-ins) and android.jar stays on the class path to run it.
+parse_src=app/src/main/java:app/src/nocontrol/java:app/src/nogroup/java:app/src/github/java
+mkdir "$voice_test_dir/parse"
+"${JAVA_HOME:+$JAVA_HOME/bin/}javac" -nowarn -cp "${JSON_JAR:-}:$ANDROID_JAR" -sourcepath "$parse_src" -d "$voice_test_dir/parse" \
+  app/src/main/java/com/thinkoff/tensorfold/AgentTools.java tests/AgentToolsParseTest.java tests/ShellToolParseTest.java
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir/parse:${JSON_JAR:-}:$ANDROID_JAR" com.thinkoff.tensorfold.AgentToolsParseTest
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -cp "$voice_test_dir/parse:${JSON_JAR:-}:$ANDROID_JAR" com.thinkoff.tensorfold.ShellToolParseTest
 sh scripts/test-slack.sh
 sh scripts/test-tools.sh
 

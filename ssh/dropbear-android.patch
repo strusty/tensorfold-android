@@ -1,0 +1,126 @@
+diff --git a/src/cli-auth.c b/src/cli-auth.c
+index 9efbe9c..648639d 100644
+--- a/src/cli-auth.c
++++ b/src/cli-auth.c
+@@ -31,6 +31,34 @@
+ #include "ssh.h"
+ #include "packet.h"
+ #include "runopts.h"
++#ifdef __ANDROID__
++/* Bionic has no getpass(): read a line from the terminal with the echo off. */
++#include <termios.h>
++static char *getpass(const char *prompt) {
++	static char buf[256];
++	struct termios old, noecho;
++	int fd = open("/dev/tty", O_RDWR | O_NOCTTY);
++	int have_tty = fd >= 0 && tcgetattr(fd, &old) == 0;
++	size_t n = 0;
++	char ch;
++	if (fd < 0) fd = STDIN_FILENO;
++	if (have_tty) {
++		noecho = old;
++		noecho.c_lflag &= ~(tcflag_t)ECHO;
++		tcsetattr(fd, TCSAFLUSH, &noecho);
++	}
++	(void)!write(have_tty ? fd : STDERR_FILENO, prompt, strlen(prompt));
++	while (n + 1 < sizeof(buf) && read(fd, &ch, 1) == 1 && ch != '\n') buf[n++] = ch;
++	buf[n] = '\0';
++	if (have_tty) {
++		tcsetattr(fd, TCSAFLUSH, &old);
++		(void)!write(fd, "\n", 1);
++		close(fd);
++	}
++	return buf;
++}
++#endif
++
+ 
+ /* Send a "none" auth request to get available methods */
+ void cli_auth_getmethods() {
+diff --git a/src/common-session.c b/src/common-session.c
+index b4ad3a4..268ac74 100644
+--- a/src/common-session.c
++++ b/src/common-session.c
+@@ -660,6 +660,24 @@ void fill_passwd(const char* username) {
+ 	if (ses.authstate.pw_passwd)
+ 		m_free(ses.authstate.pw_passwd);
+ 
++#ifdef __ANDROID__
++	/* An Android app is one Linux user with no /etc/passwd entry of its own choosing: whatever name the client
++	 * sends, the session is this process's user. Bionic's entry says home "/" (not writable), so home is the
++	 * server's HOME, and the shell is the system one. */
++	(void)username;
++	pw = getpwuid(getuid());
++	if (!pw) {
++		return;
++	}
++	ses.authstate.pw_uid = pw->pw_uid;
++	ses.authstate.pw_gid = pw->pw_gid;
++	ses.authstate.pw_name = m_strdup(pw->pw_name);
++	{
++		const char *home = getenv("HOME");
++		ses.authstate.pw_dir = m_strdup(home && home[0] == '/' ? home : pw->pw_dir);
++	}
++	ses.authstate.pw_shell = m_strdup("/system/bin/sh");
++#else
+ 	pw = getpwnam(username);
+ 	if (!pw) {
+ 		return;
+@@ -669,6 +687,7 @@ void fill_passwd(const char* username) {
+ 	ses.authstate.pw_name = m_strdup(pw->pw_name);
+ 	ses.authstate.pw_dir = m_strdup(pw->pw_dir);
+ 	ses.authstate.pw_shell = m_strdup(pw->pw_shell);
++#endif
+ 	{
+ 		char *passwd_crypt = pw->pw_passwd;
+ #ifdef HAVE_SHADOW_H
+diff --git a/src/svr-auth.c b/src/svr-auth.c
+index ca19382..eb535c2 100644
+--- a/src/svr-auth.c
++++ b/src/svr-auth.c
+@@ -315,6 +315,10 @@ static int checkusername(const char *username, unsigned int userlen) {
+ 	/* check the shell is valid. If /etc/shells doesn't exist, getusershell()
+ 	 * should return some standard shells like "/bin/sh" and "/bin/csh" (this
+ 	 * is platform-specific) */
++#ifdef __ANDROID__
++	(void)listshell;
++	goto goodshell;
++#else
+ 	setusershell();
+ 	while ((listshell = getusershell()) != NULL) {
+ 		TRACE(("test shell is '%s'", listshell))
+@@ -330,9 +334,12 @@ static int checkusername(const char *username, unsigned int userlen) {
+ 	dropbear_log(LOG_WARNING, "User '%s' has invalid shell, rejected",
+ 				ses.authstate.pw_name);
+ 	return DROPBEAR_FAILURE;
+-	
++#endif
++
+ goodshell:
++#ifndef __ANDROID__
+ 	endusershell();
++#endif
+ 	TRACE(("matching shell"))
+ 
+ 	TRACE(("uid = %d", ses.authstate.pw_uid))
+diff --git a/src/svr-chansession.c b/src/svr-chansession.c
+index 9654918..11af3c1 100644
+--- a/src/svr-chansession.c
++++ b/src/svr-chansession.c
+@@ -1009,11 +1009,16 @@ static void execchild(const void *user_data) {
+ 	addnewvar("LOGNAME", ses.authstate.pw_name);
+ 	addnewvar("HOME", ses.authstate.pw_dir);
+ 	addnewvar("SHELL", get_user_shell());
++#ifdef __ANDROID__
++	if (!(svr_opts.pass_on_env && getenv("PATH")))
++#endif
++	{
+ 	if (getuid() == 0) {
+ 		addnewvar("PATH", DEFAULT_ROOT_PATH);
+ 	} else {
+ 		addnewvar("PATH", DEFAULT_PATH);
+ 	}
++	}
+ 	if (cp != NULL) {
+ 		addnewvar("LANG", cp);
+ 		m_free(cp);

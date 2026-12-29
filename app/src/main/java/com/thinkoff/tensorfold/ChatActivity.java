@@ -132,6 +132,27 @@ public final class ChatActivity extends Activity implements FaceStage {
     private EngineRuns.Run chatRun = new EngineRuns.Run();
     /** The GPU check that Server mode started by itself, while it runs. */
     private EngineRuns.Run autoCheck;
+    // The shell tool and the commands typed in the message box (ShellCore, ShellTool, SlashCommands).
+    /** Stop for the shell command that is running now; null when none is. */
+    private volatile ShellCore.Cancel shellCancel;
+    /** "Always" was tapped on a command's question: the model's commands run unasked until a new chat or a restart. */
+    private boolean shellAlways;
+    /** The model's commands for the current message: how many, the last one, and where their results are in the history. */
+    private int turnShellCalls, turnShellRefused;
+    private String turnShellLast;
+    private final java.util.List<Integer> turnShellAt = new java.util.ArrayList<>();
+    /** What the person ran with /sh since their last message: it goes in front of the next one, so the model has seen it. */
+    private final java.util.List<String> shellSaid = new java.util.ArrayList<>();
+    /** The same for the turn being answered, to put back when that turn fails and is undone. */
+    private java.util.List<String> turnShellSaid = new java.util.ArrayList<>();
+    /** The send button was tapped: only such a line is read as a command, never a spoken one, a starter or a phone line. */
+    private boolean typedLine;
+    /** The commands that fit what is typed after "/", just above the message box; it scrolls when they are many. */
+    private LinearLayout slashList;
+    private ScrollView slashScroll;
+    /** The last reply as measured, for /stats: its tokens and the wait for its first word. */
+    private int lastReplyTokens;
+    private double lastFirstWordSecs;
     private boolean canvasMode = false;
     private boolean modelLoadedOnce = false;
     private String lastCanvasHtml = null;
@@ -1502,6 +1523,7 @@ public final class ChatActivity extends Activity implements FaceStage {
             if (b == null) continue;
             any = true;
             if ("user".equals(b.optString("role"))) addUserBubble(b.optString("text"));
+            else if ("note".equals(b.optString("role"))) addNoteBubble(b.optString("text"));
             else addSavedReply(b, canvasMode);
         }
         welcomeContainer.setVisibility(any ? View.GONE : View.VISIBLE);
@@ -2598,7 +2620,10 @@ public final class ChatActivity extends Activity implements FaceStage {
         input.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            public void afterTextChanged(Editable s) { updateActionButton(); }
+            public void afterTextChanged(Editable s) {
+                updateActionButton();
+                updateSlashList();
+            }
         });
         composerBox.addView(input, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -2634,12 +2659,10 @@ public final class ChatActivity extends Activity implements FaceStage {
         actionBtn.setGravity(Gravity.CENTER);
         actionBtn.setOnClickListener(v -> {
             if (busy) {
-                stoppedByUser = true;
-                PhoneControl.stop();
-                voice.stop();
-                EngineBridge.cancel(chatRun);
-                EngineBridge.stop();
-                setStatus("Stopping generation…", HOTPINK, true);
+                stopTurn();
+                // While a reply is written this button is Stop, so "/stop" typed then cannot be sent: it has done its work.
+                SlashCommands.Parsed typed = SlashCommands.parse(input.getText().toString().trim());
+                if (typed != null && typed.command.name.equals("stop")) input.setText("");
             } else if (roomStop) {
                 stopRoomAnswer();
             } else if (groupStop) {
@@ -2647,16 +2670,90 @@ public final class ChatActivity extends Activity implements FaceStage {
                 updateActionButton();
             } else {
                 byUser = true;
+                typedLine = true;
                 submit();
+                typedLine = false;
             }
         });
         LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(dp(36), dp(36));
         actLp.setMargins(0, dp(3), 0, dp(3));
         composerBox.addView(actionBtn, actLp);
 
+        // The commands that fit "/he...", above the box; empty and gone for any other text (updateSlashList).
+        slashList = new LinearLayout(this);
+        slashList.setOrientation(LinearLayout.VERTICAL);
+        slashList.setBackground(rounded(SURFACE_RAISED, 14, BORDER_STRONG, 1));
+        slashList.setPadding(dp(4), dp(4), dp(4), dp(4));
+        slashScroll = new ScrollView(this);
+        slashScroll.addView(slashList, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        slashScroll.setVisibility(View.GONE);
+        LinearLayout.LayoutParams slashLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        slashLp.bottomMargin = dp(6);
+        outer.addView(slashScroll, slashLp);
+
         outer.addView(composerBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         return outer;
+    }
+
+    /** Rows the list shows before it scrolls: "/" alone fits fourteen commands, and the chat should stay in sight. */
+    private static final int SLASH_ROWS = 5;
+
+    /**
+     * Shows the commands that start with what is typed, while the box holds "/" and the start of a name and nothing
+     * else. A tap on one puts it in the box. Not in a room or in group mode, where a line goes to other people.
+     */
+    private void updateSlashList() {
+        if (slashList == null) return;
+        java.util.List<SlashCommands.Command> fits = roomSlug != null || (faceToFace != null && faceToFace.isTextOnly())
+                ? java.util.Collections.<SlashCommands.Command>emptyList() : SlashCommands.suggest(input.getText().toString());
+        slashList.removeAllViews();
+        if (fits.isEmpty()) {
+            slashScroll.setVisibility(View.GONE);
+            return;
+        }
+        for (final SlashCommands.Command c : fits) {
+            android.text.SpannableStringBuilder line = new android.text.SpannableStringBuilder(c.usage());
+            line.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, line.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            line.setSpan(new android.text.style.ForegroundColorSpan(LAVENDER), 0, line.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            line.append("  ").append(c.about);
+            TextView row = new TextView(this);
+            row.setText(line);
+            row.setTextSize(13.5f);
+            row.setTextColor(TEXT_MUTED);
+            row.setSingleLine(true);
+            row.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), 0, dp(10), 0);
+            row.setContentDescription("/" + c.name + ", " + c.about);
+            row.setOnClickListener(v -> {
+                // A command that takes something gets its space, so the list closes and the rest can be typed.
+                String fill = "/" + c.name + (c.hint.isEmpty() ? "" : " ");
+                input.setText(fill);
+                input.setSelection(fill.length());
+                slashScroll.setVisibility(View.GONE);
+            });
+            slashList.addView(row, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)));
+        }
+        slashScroll.getLayoutParams().height = fits.size() > SLASH_ROWS ? dp(38) * SLASH_ROWS + dp(8 + 19)
+                : LinearLayout.LayoutParams.WRAP_CONTENT;   // half a row more shows there is more to scroll to
+        slashScroll.requestLayout();
+        slashScroll.scrollTo(0, 0);
+        slashScroll.setVisibility(View.VISIBLE);
+    }
+
+    /** Stop, from the button or /stop: the reply being written, phone control, the voice and a running shell command. */
+    private void stopTurn() {
+        stoppedByUser = true;
+        PhoneControl.stop();
+        voice.stop();
+        EngineBridge.cancel(chatRun);
+        EngineBridge.stop();
+        ShellCore.Cancel running = shellCancel;
+        if (running != null) running.cancel();
+        setStatus(running != null ? "Stopping the command…" : "Stopping generation…", HOTPINK, true);
     }
 
     private LinearLayout buildCanvasPane() {
@@ -2984,13 +3081,7 @@ public final class ChatActivity extends Activity implements FaceStage {
         final java.util.List<ModelSpec> removable = modelsHere();
         ModelPicker.show(this, ModelSpec.offered(this), current, !removable.isEmpty(), new ModelPicker.Listener() {
             @Override public void chosen(ModelSpec m) {
-                // Nothing is lost by switching: the chat is kept under Chats and the other model stays on the phone.
-                // The new model starts a chat of its own: answers are shown under the name of the model in use.
-                saveChat();
-                clearChat();
-                ModelSpec.select(ChatActivity.this, m);
-                EngineBridge.reset();
-                recreate();
+                switchModel(m);
             }
 
             @Override public void delete() {
@@ -3625,7 +3716,10 @@ public final class ChatActivity extends Activity implements FaceStage {
             actionBtn.setEnabled(true);
             return;
         }
-        boolean canSend = (EngineBridge.ready() || roomSlug != null) && (hasText || roomSlug != null && roomAttach.any() && !roomSending && !roomAttach.copying());
+        // A typed command needs no engine: /help, /model and /sh work before a model is there.
+        boolean command = roomSlug == null && SlashCommands.parse(input.getText().toString().trim()) != null;
+        boolean canSend = (EngineBridge.ready() || roomSlug != null || command)
+                && (hasText || roomSlug != null && roomAttach.any() && !roomSending && !roomAttach.copying());
         actionBtn.setText("↑");
         actionBtn.setTextColor(canSend ? Color.WHITE : TEXT_DIM);
         actionBtn.setBackground(canSend ? circleGradient() : circle(SURFACE_RAISED, BORDER, 1));
@@ -4466,6 +4560,8 @@ public final class ChatActivity extends Activity implements FaceStage {
             if (b == null) continue;
             if ("user".equals(b.optString("role"))) {
                 addUserBubble(b.optString("text"));
+            } else if ("note".equals(b.optString("role"))) {
+                addNoteBubble(b.optString("text"));
             } else {
                 addSavedReply(b, saved.optBoolean("canvas"));
             }
@@ -4732,6 +4828,9 @@ public final class ChatActivity extends Activity implements FaceStage {
         canvasErrorBar.setVisibility(View.GONE);
         lastSketch = null;
         turnService = false; // a service run belongs to its own chat (a reviewer)
+        // "Always" for the model's shell commands was for that chat, and so was what /sh printed in it.
+        shellAlways = false;
+        shellSaid.clear();
         if (sketchCanvas && canvasMode && !getPreferences(0).getBoolean(LAST_CANVAS, false)) toggleCanvasMode();
         sketchCanvas = false;   // the user's own Canvas stays open, for pages again
         canvasWebView.loadUrl("about:blank");
@@ -4927,6 +5026,16 @@ public final class ChatActivity extends Activity implements FaceStage {
             faceToFace.typed(prompt);
             return;
         }
+        // A command typed in the box ("/help", "!ls"): done here, never sent to the model. Only a line the person
+        // sent with the button; an unknown "/word" or a path is no command and goes on as a message.
+        if (typedLine && !skipDirect && !phoneLine) {
+            SlashCommands.Parsed command = SlashCommands.parse(prompt);
+            if (command != null) {
+                input.setText("");
+                runSlash(command);
+                return;
+            }
+        }
         boolean forModel = skipDirect;
         skipDirect = false;
         final boolean phoneTurn = phoneLine;
@@ -5093,6 +5202,10 @@ public final class ChatActivity extends Activity implements FaceStage {
         final boolean environmentAsk = !tools && EnvironmentReader.isQuestion(prompt);
         SlackConnection.clearSearch();
         PhoneControl.beginTurn();
+        turnShellCalls = 0;
+        turnShellRefused = 0;
+        turnShellLast = null;
+        turnShellAt.clear();
         turnHistoryMark = history.length();
         turnBubbleMark = bubbles.length();
         turnSaved = null;
@@ -5111,13 +5224,7 @@ public final class ChatActivity extends Activity implements FaceStage {
                 // What the user's own model list tells its model, shown where the list is added.
                 String own = htmlCanvas ? "" : ModelList.instructions(this, ModelSpec.current(this));
                 if (!own.isEmpty()) system = system.isEmpty() ? own : system + " " + own;
-                if (tools) {
-                    system = (system.isEmpty() ? "" : system + "\n") + AgentTools.systemBlock(new java.util.Date(),
-                            webSearchOn(), PhoneControl.ready(this) && ModelSpec.current(this).worksPhone() ? PhoneControl.toolLines() : "",
-                            GmailTools.usable(this), CalendarTools.usable(this), DriveTools.usable(this), OutlookTools.usable(this),
-                            roomSlug == null && SlackConnection.usable(this),
-                            roomSlug == null && PendantHIDBridge.get().isConnected(), roomSlug == null && PhoneCalls.possible(this));
-                }
+                if (tools) system = (system.isEmpty() ? "" : system + "\n") + toolBlock();
                 if (!system.isEmpty()) {
                     history.put(new JSONObject().put("role", "system").put("content", system));
                 }
@@ -5173,6 +5280,18 @@ public final class ChatActivity extends Activity implements FaceStage {
                 android.util.Log.i("TensorFold", "the request needs " + askedTool + ": the model is told before its reply");
                 if (turnNotesAt < 0) turnNotesAt = history.length();
             }
+            // What the person ran with /sh or ! since their last message goes in front of this one, as the app's own
+            // Gmail search does: "!ls" and then "which is the biggest?" is one question to the model. Not for a
+            // drawing, whose message is rewritten afterwards (forgetStrokes): it waits for the next message.
+            turnShellSaid = new java.util.ArrayList<>();
+            String ranBefore = "";
+            if (sketchWhat == null && !shellSaid.isEmpty()) {
+                turnShellSaid.addAll(shellSaid);
+                shellSaid.clear();
+                StringBuilder ran = new StringBuilder("[The user ran this in the phone's shell before this message; the output is what it printed]\n");
+                for (String one : turnShellSaid) ran.append(one).append("\n");
+                ranBefore = ran.append("\n").toString();
+            }
             // The phone's own tools (timer, alarm, note, event, message): the form of a call goes with the request.
             if (tools && askedTool == null && gmailWords == null && turnHint.isEmpty() && AgentTools.mayAskTool(prompt)) {
                 turnHint = AgentTools.callHint(prompt);
@@ -5185,8 +5304,8 @@ public final class ChatActivity extends Activity implements FaceStage {
                     ? BridgesCore.nowLine(new java.util.Date(), java.util.TimeZone.getDefault()) : "";
             if (!turnNow.isEmpty() && turnNotesAt < 0) turnNotesAt = history.length();
             history.put(new JSONObject().put("role", "user").put("content", sketchWhat != null ? prompt + Sketch.rulesFor(ModelSpec.current(this).id)
-                    : htmlCanvas && !canvasChat && !environmentAsk && gmailWords == null && !CanvasCore.isRemark(prompt)
-                    ? prompt + CANVAS_TURN : prompt));
+                    : ranBefore + (htmlCanvas && !canvasChat && !environmentAsk && gmailWords == null && !CanvasCore.isRemark(prompt)
+                    ? prompt + CANVAS_TURN : prompt)));
             bubbles.put(new JSONObject().put("role", "user").put("text", prompt));
         } catch (JSONException e) {
             setStatus("Message could not be encoded", DOT_ERROR, false);
@@ -5266,15 +5385,23 @@ public final class ChatActivity extends Activity implements FaceStage {
         if (personal != null) system = system.isEmpty() ? personal : system + " " + personal;
         String own = ModelList.instructions(this, ModelSpec.current(this));
         if (!own.isEmpty()) system = system.isEmpty() ? own : system + " " + own;
-        return (system.isEmpty() ? "" : system + "\n") + AgentTools.systemBlock(new java.util.Date(),
+        return (system.isEmpty() ? "" : system + "\n") + toolBlock();
+    }
+
+    /** The tools the model has now, as its system message lists them (AgentTools.systemBlock); /tools shows the same. */
+    private String toolBlock() {
+        return AgentTools.systemBlock(new java.util.Date(),
                 webSearchOn(), PhoneControl.ready(this) && ModelSpec.current(this).worksPhone() ? PhoneControl.toolLines() : "",
                 GmailTools.usable(this), CalendarTools.usable(this), DriveTools.usable(this), OutlookTools.usable(this),
-                roomSlug == null && SlackConnection.usable(this));
+                roomSlug == null && SlackConnection.usable(this),
+                roomSlug == null && PendantHIDBridge.get().isConnected(), roomSlug == null && PhoneCalls.possible(this),
+                ShellTool.offered(this));
     }
 
     /** A turn whose answer is words for the chat: no page, no drawing, and no code asked for. */
     private boolean wordsTurn(boolean tools) {
-        return (tools || appRanTool) && sketchWhat == null && !BridgesCore.asksForCode(turnPrompt);
+        // After a shell command of this message the answer may quote what it printed: that block is wanted.
+        return (tools || appRanTool) && sketchWhat == null && turnShellAt.isEmpty() && !BridgesCore.asksForCode(turnPrompt);
     }
 
     /** What the app's own search found, as the line above the answer. */
@@ -5545,6 +5672,8 @@ public final class ChatActivity extends Activity implements FaceStage {
                     double tps = secs > 0 ? Math.max(0, count[0] - 1) / secs : 0;
                     // The plain-words line uses this same measurement, and none when fewer than two tokens came.
                     lastDecodeTokPerSec = count[0] >= 2 ? tps : 0;
+                    lastReplyTokens = count[0];
+                    lastFirstWordSecs = firstTokenNano == 0 ? 0 : (firstTokenNano - genStartNano) / 1e9;
                     android.util.Log.i("TensorFold", String.format(java.util.Locale.ROOT, "reply: %d tokens at %.1f tok/s",
                             count[0], tps));
                     setStatus(String.format("%d tokens · %.2f tok/s decode · PSS %d MB",
@@ -5573,6 +5702,7 @@ public final class ChatActivity extends Activity implements FaceStage {
                     boolean followUp = false;
                     final java.util.List<AgentTools.Call> webCalls = new java.util.ArrayList<>();
                     final java.util.List<AgentTools.Call> phoneCalls = new java.util.ArrayList<>();
+                    final java.util.List<AgentTools.Call> shellCalls = new java.util.ArrayList<>();
                     final String webKey = WebSearch.key(this);
                     // The user's own key goes first; the built-in search is for this private chat only.
                     final boolean builtIn = webKey == null && roomSlug == null && BuiltInSearch.on(this);
@@ -5610,6 +5740,13 @@ public final class ChatActivity extends Activity implements FaceStage {
                                 boolean repeated = false, ranHere = false;
                                 if (builtIn) notRun.putAll(BuiltInSearchCore.notRun(parsed.calls, chainCalls));
                                 for (AgentTools.Call c : parsed.calls) {
+                                    // A shell command may ask the person first and runs on its own thread, below.
+                                    // The same command twice is not the loop it is for a search ("ls" before and
+                                    // after writing a file): runShellCalls has its own rule and its own limit.
+                                    if (c.name.equals(ShellCore.TOOL)) {
+                                        shellCalls.add(c);
+                                        continue;
+                                    }
                                     String key = builtIn && c.name.equals("web_search") ? BuiltInSearchCore.key(c)
                                             : c.name + "|" + new java.util.TreeMap<>(c.args);
                                     if (notRun.containsKey(c)) {
@@ -5715,12 +5852,19 @@ public final class ChatActivity extends Activity implements FaceStage {
                                         history.put(new JSONObject().put("role", "tool").put("content", notRun.get(c)));
                                     webCalls.clear();
                                 }
-                                if (repeated && !ranHere && webCalls.isEmpty() && phoneCalls.isEmpty()) {
+                                if (repeated && !ranHere && webCalls.isEmpty() && phoneCalls.isEmpty() && shellCalls.isEmpty()) {
                                     // The same call again after its result (Qwen4 on the Duo, 20 Dec 2026): a second
                                     // result can fill the context. Ask for the answer instead.
                                     android.util.Log.i("TensorFold", "tool call repeated after its result: told the model to answer");
                                     history.put(new JSONObject().put("role", "user").put("content", AgentTools.ANSWER_NOW));
                                     followUp = true;
+                                }
+                                if (!phoneCalls.isEmpty() && !shellCalls.isEmpty()) {
+                                    // Phone control takes one step per reply and then shows the model the screen: a
+                                    // shell command in the same reply gets its answer here instead of none at all.
+                                    for (int i = 0; i < shellCalls.size(); i++) history.put(new JSONObject().put("role", "tool")
+                                            .put("content", "Not run: a phone step and a shell command cannot share a reply. Call shell again on its own."));
+                                    shellCalls.clear();
                                 }
                                 followUp &= depth < 2;
                                 display = lines.toString();
@@ -5796,14 +5940,16 @@ public final class ChatActivity extends Activity implements FaceStage {
                                         reply.body.setText(styled(display));
                                     }
                                 } else if (parsed != null && depth < 2 && !AgentTools.anyAction(chainCalls)
+                                        && turnShellAt.isEmpty()
                                         && AgentTools.claimsAction(turnPrompt, parsed.text, appRanTool || !chainCalls.isEmpty())) {
+                                    // (Not after a shell command of this message: "I've created the file" is then true.)
                                     // Said it did something, ran nothing: ask once more, out of the user's sight.
                                     history.put(new JSONObject().put("role", "user").put("content", AgentTools.NUDGE));
                                     display = BridgesCore.plainReply(parsed.text) + "\n⚠️ Not done yet: no tool ran. Asking the model to make the call…";
                                     settleText();
                                     reply.body.setText(styled(display));
                                     followUp = true;
-                                } else if (parsed != null && depth < 2 && !appRanTool && chainCalls.isEmpty() && AgentTools.claimsLookup(parsed.text)
+                                } else if (parsed != null && depth < 2 && !appRanTool && chainCalls.isEmpty() && turnShellAt.isEmpty() && AgentTools.claimsLookup(parsed.text)
                                         && (GmailTools.usable(this) || CalendarTools.usable(this) || DriveTools.usable(this)
                                             || roomSlug == null && SlackConnection.usable(this))) {
                                     // It said what a search gave, and no search ran since the user's message.
@@ -5930,6 +6076,8 @@ public final class ChatActivity extends Activity implements FaceStage {
                             // Undo only this question; earlier turns (and tools that already ran) stay in memory.
                             truncate(history, turnHistoryMark);
                             truncate(bubbles, turnBubbleMark);
+                            shellSaid.addAll(0, turnShellSaid);
+                            turnShellSaid = new java.util.ArrayList<>();
                             // The question leaves the screen too (it is back in the input), so what is shown matches
                             // what is saved; the error reply stays until the next message.
                             if (messages.getChildCount() > turnViewMark + 1) messages.removeViewAt(turnViewMark);
@@ -6017,6 +6165,11 @@ public final class ChatActivity extends Activity implements FaceStage {
                                     runPhoneSteps(reply, depth, turn, phoneCalls);
                                     return;
                                 }
+                                if (epoch == turn && !shellCalls.isEmpty()) {
+                                    // The same reply also asked for a shell command: that runs now, then the model answers.
+                                    runShellCalls(reply, depth, turn, shellCalls, 0);
+                                    return;
+                                }
                                 // busy stays on from step to step, so that the engine is kept for this turn.
                                 if (epoch == turn) {
                                     generate(addAssistantBubble(), depth + 1, true);
@@ -6029,6 +6182,11 @@ public final class ChatActivity extends Activity implements FaceStage {
                                 }
                             });
                         }, "web-search").start();
+                        return;
+                    }
+                    if (!shellCalls.isEmpty() && epoch == turn) {
+                        // busy stays on while the commands run; the model's answer to them is the next turn.
+                        runShellCalls(reply, depth, turn, shellCalls, 0);
                         return;
                     }
                     if (followUp && epoch == turn) {
@@ -6187,6 +6345,631 @@ public final class ChatActivity extends Activity implements FaceStage {
         voice.generationFinished("", false);
         updateStage();
         PhoneControl.finishTurn("");
+    }
+
+    // ── The shell tool: the model's commands ────────────────────────────────────────────────────────────────────
+
+    /** The question open on the model's command, to close it with the screen. */
+    private AlertDialog shellDialog;
+
+    /**
+     * The model's shell calls of one reply, one after another from {@code at}, each on its own thread (ShellTool.run
+     * waits for the command). The command and what it printed go into the reply's bubble; the model reads the result
+     * in the next turn and may run another, up to ShellCore.MAX_CALLS for one message of the person's. Stop ends the
+     * command that is running and the turn.
+     */
+    private void runShellCalls(final AssistantBubble reply, final int depth, final int turn,
+                               final java.util.List<AgentTools.Call> calls, final int at) {
+        if (epoch != turn) {
+            busy = false;
+            updateActionButton();
+            updateVoiceButton(voice.active());
+            updateNewChatButton();
+            return;
+        }
+        if (at == 0) {
+            // The model has read the results before this reply: they keep their first and last lines, so the new ones
+            // have room in the prompt (ShellCore.MODEL_CHARS). Phone control does the same with its older screens.
+            try {
+                for (int i : turnShellAt) {
+                    JSONObject m = history.optJSONObject(i);
+                    if (m != null && "tool".equals(m.optString("role"))) {
+                        m.put("content", ShellCore.older(m.optString("content"), ShellCore.OLDER_CHARS));
+                    }
+                }
+            } catch (JSONException ignored) {
+            }
+        }
+        if (at >= calls.size()) {
+            if (stoppedByUser) {
+                finishShellTurn(turn, "Stopped");
+                return;
+            }
+            if (turnShellRefused >= SHELL_REFUSALS) {
+                // Told no three times (the limit, a no from the person, the shell off, a call with no command) and
+                // it asked again: another turn would only be the next one. The person's next message goes on from here.
+                JSONObject saved = bubbles.optJSONObject(bubbles.length() - 1);
+                String line = "⚠️ The model kept asking for commands that were not run, so its answer ends here.";
+                settleText();
+                reply.body.append(styled("\n" + line));
+                try {
+                    if (saved != null && "assistant".equals(saved.optString("role"))) saved.put("text", saved.optString("text") + "\n" + line);
+                } catch (JSONException ignored) {
+                }
+                finishShellTurn(turn, "Ready · " + modeLabel() + " · on-device");
+                return;
+            }
+            busy = false;
+            // The shell has its own limits (MAX_CALLS, SHELL_REFUSALS), so its turns do not use up the two look-ups a
+            // question may have: after commands the model can still search the web once and answer from that.
+            generate(addAssistantBubble(), Math.max(1, depth), true);
+            return;
+        }
+        final AgentTools.Call c = calls.get(at);
+        final String command = c.args.get("command") == null ? "" : c.args.get("command");
+        final int seconds = ShellCore.timeoutSeconds(c.args.containsKey("timeout_seconds") ? c.args.get("timeout_seconds") : c.args.get("timeout"));
+        final Runnable next = () -> runShellCalls(reply, depth, turn, calls, at + 1);
+        final String mode = ShellTool.mode(this);
+        String refused = null, shownWhy = null;
+        if (stoppedByUser) {
+            refused = "Not run: the user pressed Stop.";
+            shownWhy = "⏹ Not run: stopped";
+        } else if (ShellCore.OFF.equals(mode) || !getPreferences(0).getBoolean(AgentTools.PREF, true)) {
+            // Switched off after this chat's tool list was written, or a saved chat from when it was on.
+            refused = "Not run: the user has switched the shell tool off. Tell them it can be switched on in Settings or with /shell ask.";
+            shownWhy = "⚠️ Not run: the shell is off (Settings, or /shell ask)";
+        } else if (command.isEmpty()) {
+            refused = "Not run: the call held no whole command (it may have been cut off). Send it again as <function=shell>, "
+                    + "<parameter=command>, the command, </parameter>, </function>.";
+            shownWhy = "⚠️ Not run: the model's call had no whole command";
+        } else if (turnShellCalls >= ShellCore.MAX_CALLS) {
+            // A model that cannot find its answer would go on for ever, and each command is a wait for the person.
+            refused = "Not run: " + ShellCore.MAX_CALLS + " commands have run for this message, which is the limit. Answer the user "
+                    + "now from the results above. Do not call a tool.";
+            shownWhy = "⚠️ Not run: " + ShellCore.MAX_CALLS + " commands is the limit for one message";
+        } else if (command.equals(turnShellLast)) {
+            refused = "Not run again: this is the command that just ran, and its output is above. Answer from it, or run a different command.";
+            shownWhy = "⚠️ Not run again: the same command just ran";
+        }
+        if (refused != null) {
+            if (!stoppedByUser) turnShellRefused++;
+            shellShown(reply, refused, ShellCore.transcript(command, shownWhy));
+            next.run();
+            return;
+        }
+        turnShellCalls++;
+        // The results of one reply share the newest result's room.
+        final int modelChars = Math.max(600, ShellCore.MODEL_CHARS / calls.size());
+        final Runnable go = () -> {
+            turnShellLast = command;
+            final ShellCore.Cancel cancel = new ShellCore.Cancel();
+            shellCancel = cancel;
+            if (stoppedByUser) cancel.cancel();
+            String first = command.split("\n", 2)[0];
+            setStatus("Running: " + (first.length() > 40 ? first.substring(0, 39) + "…" : first), MAGENTA, true);
+            new Thread(() -> {
+                final ShellCore.Result r = ShellTool.run(this, command, seconds, ShellCore.SHOWN_CHARS, cancel);
+                android.util.Log.i("TensorFold", "shell: " + r.status());   // the status only, never the command or its output
+                onUi(() -> {
+                    if (shellCancel == cancel) shellCancel = null;
+                    shellShown(reply, r.forModel(modelChars), ShellCore.transcript(command, r, ShellCore.SHOWN_CHARS));
+                    next.run();
+                });
+            }, "shell").start();
+        };
+        if (ShellCore.AUTO.equals(mode) || shellAlways) {
+            go.run();
+            return;
+        }
+        // Ask mode. The model reads text it did not write (web results, mail, files), and a command runs as this app,
+        // whose own files hold the Google, Slack and Outlook connection tokens. So no command of the model's runs
+        // unseen unless the person chose that: here with Always, for this chat, or with "auto" in Settings.
+        setStatus("Waiting for your answer…", MAGENTA, false);
+        askShell(command, seconds, answer -> {
+            if (answer == SHELL_NO) {
+                turnShellRefused++;
+                shellShown(reply, "Not run: the user said no to this command. Do not try it another way; ask the user what they want instead.",
+                        ShellCore.transcript(command, "⚠️ Not run: you said no"));
+                next.run();
+                return;
+            }
+            if (answer == SHELL_ALWAYS) shellAlways = true;
+            go.run();
+        });
+    }
+
+    private static final int SHELL_RUN = 0, SHELL_ALWAYS = 1, SHELL_NO = 2;
+    /** Shell calls refused for one message before the model's turn is ended. */
+    private static final int SHELL_REFUSALS = 3;
+
+    /** Shows the exact command with Run, Always and Don't run. Back is Don't run; a screen that is closing runs nothing. */
+    private void askShell(String command, int seconds, final java.util.function.IntConsumer answer) {
+        if (destroyed || isFinishing()) {
+            answer.accept(SHELL_NO);
+            return;
+        }
+        final boolean[] answered = {false};
+        final java.util.function.IntConsumer once = a -> {
+            if (answered[0]) return;
+            answered[0] = true;
+            shellDialog = null;
+            answer.accept(a);
+        };
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(10), dp(22), 0);
+        TextView code = new TextView(this);
+        code.setText(command);
+        code.setTypeface(Typeface.MONOSPACE);
+        code.setTextSize(13.5f);
+        code.setTextColor(Color.WHITE);
+        code.setTextIsSelectable(true);
+        code.setBackground(rounded(0xFF0C0C13, 10, BORDER_STRONG, 1));
+        code.setPadding(dp(12), dp(10), dp(12), dp(10));
+        box.addView(code);
+        TextView about = new TextView(this);
+        about.setText("The model wants to run this in the phone's shell. It runs as this app, not as root: it can read and "
+                + "change this app's own files and use the network. It is stopped after " + seconds + " s.\n\n"
+                + "Always: the model's commands run without asking for the rest of this chat.");
+        about.setTextSize(13f);
+        about.setTextColor(TEXT_MUTED);
+        about.setPadding(0, dp(12), 0, 0);
+        box.addView(about);
+        shellDialog = new AlertDialog.Builder(this)
+                .setTitle("Run this command?")
+                .setView(scrolling(box))
+                .setPositiveButton("Run", (d, w) -> once.accept(SHELL_RUN))
+                .setNeutralButton("Always", (d, w) -> once.accept(SHELL_ALWAYS))
+                .setNegativeButton("Don't run", (d, w) -> once.accept(SHELL_NO))
+                .setOnCancelListener(d -> once.accept(SHELL_NO))
+                .create();
+        shellDialog.setCanceledOnTouchOutside(false);   // a tap beside it is not an answer
+        shellDialog.show();
+    }
+
+    /**
+     * One shell call's end: its tool message for the model, and its lines in the reply's bubble. The saved chat keeps
+     * the bubble's text with the block marks, so the command is in a fixed-width block again when the chat is reopened.
+     */
+    private void shellShown(AssistantBubble reply, String forModel, String shown) {
+        JSONObject saved = bubbles.optJSONObject(bubbles.length() - 1);
+        boolean mine = saved != null && "assistant".equals(saved.optString("role"));
+        String before = mine ? saved.optString("text") : reply.body.getText().toString();
+        if (before.equals("…")) before = "";
+        String text = (before.isEmpty() ? "" : before + "\n") + shown;
+        try {
+            turnShellAt.add(history.length());
+            history.put(new JSONObject().put("role", "tool").put("content", forModel));
+            if (mine) saved.put("text", text);
+        } catch (JSONException ignored) {
+        }
+        settleText();
+        reply.body.setTextColor(TEXT_SOFT);
+        reply.body.setTypeface(null, Typeface.NORMAL);
+        reply.body.setText(styled(text));
+        scrollToBottom(false);
+    }
+
+    /** The turn ends during the model's shell commands (Stop, or too many refused), as a stopped reply does. */
+    private void finishShellTurn(int turn, String status) {
+        busy = false;
+        if (epoch == turn) saveChat();
+        getPreferences(0).edit().putBoolean("turn_active", false).apply();
+        updateFriendlyStats();
+        updateActionButton();
+        updateVoiceButton(voice.active());
+        updateNewChatButton();
+        setStatus(status, DOT_READY, false);
+        stageGenerating = false;
+        voice.generationFinished("", false);
+        updateStage();
+        PhoneControl.finishTurn("");
+    }
+
+    // ── Commands typed in the message box (SlashCommands) ───────────────────────────────────────────────────────
+
+    /** Does what a typed command names. Each one is something the app already does from a button or from Settings. */
+    private void runSlash(SlashCommands.Parsed typed) {
+        final String arg = typed.args;
+        switch (typed.command.name) {
+            case "help":
+                addNote(SlashCommands.help());
+                break;
+            case "new":
+                if (messages.getChildCount() == 0) setStatus("This is already a new chat", DOT_READY, false);
+                else clearChat();
+                break;
+            case "stop":
+                // submit() takes nothing while a reply is written (the send button is Stop then, and clears "/stop").
+                addNote("Nothing is running. While a reply is being written, the send button is Stop.");
+                break;
+            case "model":
+                slashModel(arg);
+                break;
+            case "fast":
+                setFastMode(true);
+                break;
+            case "exact":
+                setFastMode(false);
+                break;
+            case "canvas": {
+                Boolean want = SlashCommands.onOff(arg);
+                if (!arg.isEmpty() && want == null) {
+                    addNote("Usage: /canvas, /canvas on or /canvas off.");
+                } else if (want == null || want != canvasMode) {
+                    toggleCanvasMode();   // the Canvas button's own two lines
+                    saveChat();
+                } else {
+                    setStatus(canvasMode ? "Canvas is already on" : "Canvas is already off", DOT_READY, false);
+                }
+                break;
+            }
+            case "tools":
+                addNote(toolsNote());
+                break;
+            case "shell":
+                slashShell(arg);
+                break;
+            case "sh":
+                runTypedShell(arg);
+                break;
+            case "ssh":
+                if (!ShellTool.hasSsh(this)) addNote("This build has no SSH programs.");
+                else runTypedShell(SshCore.showKey(), "/ssh", false);
+                break;
+            case "sshd":
+                slashSshd(arg);
+                break;
+            case "stats":
+                addNote(statsNote());
+                break;
+            case "copy":
+                copyLastReply();
+                break;
+            case "settings":
+                showVoiceSettings();
+                break;
+            case "version":
+                addNote(versionText() + "\nModel: " + ModelSpec.current(this).label + " (" + ModelSpec.current(this).id + ") · " + modeLabel());
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * A note from the app in the chat: a command's answer. It looks unlike a reply (its own heading instead of the
+     * model's name, a lavender edge, smaller words), is never read aloud (only generate() speaks) and is not sent to
+     * the model.
+     */
+    private AssistantBubble addNoteBubble(String text) {
+        welcomeContainer.setVisibility(View.GONE);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.START);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(BG, 12, 0x66E6B8FF, 1));
+        card.setPadding(dp(12), dp(8), dp(12), dp(10));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText("APP · NOT FROM THE MODEL");
+        name.setTextSize(10f);
+        name.setTypeface(null, Typeface.BOLD);
+        name.setTextColor(TEXT_DIM);
+        header.addView(name);
+        ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(LAVENDER));
+        spinner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(12), dp(12));
+        spLp.setMarginStart(dp(8));
+        header.addView(spinner, spLp);
+        card.addView(header);
+
+        TextView body = new TextView(this);
+        body.setText(styled(text));
+        body.setTextSize(13.5f);
+        body.setLineSpacing(dp(2), 1.0f);
+        body.setTextColor(TEXT_MUTED);
+        body.setTextIsSelectable(true);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bodyLp.topMargin = dp(4);
+        card.addView(body, bodyLp);
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.rightMargin = dp(24);
+        row.addView(card, cardLp);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.bottomMargin = dp(12);
+        messages.addView(row, rowLp);
+        scrollToBottom(true);
+        return new AssistantBubble(body, spinner, card);
+    }
+
+    /** A note on screen only: it is not saved with the chat (what /sh printed is: runTypedShell). */
+    private void addNote(String text) {
+        addNoteBubble(text);
+        updateNewChatButton();
+    }
+
+    /**
+     * /sh and "!": the person's own command, so it runs without a question, whatever the shell setting says about
+     * the model's. Off the main thread; Stop ends it. What it printed is kept for the model's next turn (shellSaid).
+     */
+    private void runTypedShell(final String command) {
+        if (command.isEmpty()) {
+            addNote("Usage: /sh <command>, or !<command>. For example: !ls -la");
+            return;
+        }
+        runTypedShell(command, command, true);
+    }
+
+    /**
+     * /sshd: the SSH server into the shell (SshCore). "allow" writes the key itself, in Java, so nothing the person
+     * pasted is ever part of a command line; the rest are fixed command lines run like a typed "!command".
+     */
+    private void slashSshd(String args) {
+        if (!ShellTool.hasSsh(this)) {
+            addNote("This build has no SSH programs.");
+            return;
+        }
+        String verb = SshCore.verb(args);
+        if (verb == null) {
+            addNote("Usage: /sshd, /sshd start, /sshd stop, /sshd allow <public key line>.");
+            return;
+        }
+        switch (verb) {
+            case "allow": {
+                String line = SshCore.publicKeyLine(SshCore.rest(args));
+                if (line == null) {
+                    addNote("That is not a public key line. It looks like: ssh-ed25519 AAAA... name. On the other machine: cat ~/.ssh/id_ed25519.pub");
+                    return;
+                }
+                try {
+                    java.io.File dir = new java.io.File(ShellTool.home(this), ".ssh");
+                    if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("no ~/.ssh");
+                    android.system.Os.chmod(dir.getAbsolutePath(), 0700);
+                    java.io.File keys = new java.io.File(dir, "authorized_keys");
+                    String have = keys.isFile() ? new String(java.nio.file.Files.readAllBytes(keys.toPath()), java.nio.charset.StandardCharsets.UTF_8) : "";
+                    String body = line.split(" ")[1];
+                    if (have.contains(" " + body)) {
+                        addNote("That key may already log in.");
+                        return;
+                    }
+                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(keys, true)) {
+                        out.write(((have.isEmpty() || have.endsWith("\n") ? "" : "\n") + line + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    android.system.Os.chmod(keys.getAbsolutePath(), 0600);
+                    addNote("Added. Whoever holds that key can now log in to this app's shell while the server runs (/sshd start).");
+                } catch (Exception e) {
+                    addNote("The key could not be saved: " + e.getMessage());
+                }
+                break;
+            }
+            case "start":
+                runTypedShell(SshCore.start(), "/sshd start", false);
+                break;
+            case "stop":
+                runTypedShell(SshCore.stop(), "/sshd stop", false);
+                break;
+            default:
+                runTypedShell(SshCore.status(), "/sshd", false);
+                break;
+        }
+    }
+
+    /**
+     * {@code shown}: what the transcript names as the command (a built-in's script is long and not the person's).
+     * {@code forModel}: whether the model sees the exchange on its next turn; the built-ins' answers are for the person.
+     */
+    private void runTypedShell(final String command, final String shown0, final boolean forModel) {
+        final AssistantBubble note = addNoteBubble(ShellCore.transcript(shown0, "running…"));
+        note.spinner.setVisibility(View.VISIBLE);
+        final ShellCore.Cancel cancel = new ShellCore.Cancel();
+        shellCancel = cancel;
+        busy = true;
+        stoppedByUser = false;
+        // A spoken conversation does not listen while the command runs, as while a reply is written: a line heard
+        // then could not be sent and would sit in the box.
+        voice.generationStarted();
+        updateActionButton();
+        updateVoiceButton(false);
+        updateNewChatButton();
+        setStatus("Running the command…", MAGENTA, true);
+        new Thread(() -> {
+            // The person can stop it, so it gets the longest limit there is.
+            final ShellCore.Result r = ShellTool.run(this, command, ShellCore.MAX_TIMEOUT_S, ShellCore.SHOWN_CHARS, cancel);
+            android.util.Log.i("TensorFold", "shell (typed): " + r.status());
+            onUi(() -> {
+                if (shellCancel == cancel) shellCancel = null;
+                busy = false;
+                String shown = ShellCore.transcript(shown0, r, ShellCore.SHOWN_CHARS);
+                note.spinner.setVisibility(View.GONE);
+                note.body.setText(styled(shown));
+                try {
+                    bubbles.put(new JSONObject().put("role", "note").put("text", shown));
+                } catch (JSONException ignored) {
+                }
+                // For the model's next turn; the oldest go when there is more than one result's worth.
+                if (forModel) shellSaid.add("$ " + command + "\n" + r.forModel(ShellCore.MODEL_CHARS));
+                int total = 0;
+                for (String one : shellSaid) total += one.length();
+                while (shellSaid.size() > 1 && total > ShellCore.MODEL_CHARS + 600) total -= shellSaid.remove(0).length();
+                saveChat();
+                setStatus(r.cancelled ? "Stopped" : r.timedOut ? "The command ran out of time" : "Ready · " + modeLabel() + " · on-device",
+                        DOT_READY, false);
+                updateActionButton();
+                updateVoiceButton(voice.active());
+                updateNewChatButton();
+                scrollToBottom(false);
+                voice.generationFinished("", true);   // nothing to say: it listens again when voice is on
+            });
+        }, "shell").start();
+    }
+
+    /** /model: the list with no name; with one, the model it means when that is on this phone. */
+    private void slashModel(String want) {
+        if (want.isEmpty()) {
+            showModelSwitcher();
+            return;
+        }
+        java.util.List<ModelSpec> offered = ModelSpec.offered(this);
+        java.util.List<String[]> names = new java.util.ArrayList<>();
+        for (ModelSpec m : offered) names.add(new String[]{m.id, m.label});
+        ModelSpec current = ModelSpec.current(this);
+        int hit = SlashCommands.pick(want, names);
+        StringBuilder list = new StringBuilder("Models:");
+        for (ModelSpec m : offered) {
+            list.append("\n").append(m.label).append(" (").append(m.id).append("): ")
+                    .append(m == current ? "in use" : modelOnPhone(m) ? "on this phone" : "not downloaded");
+        }
+        if (hit < 0) {
+            addNote((hit == SlashCommands.AMBIGUOUS ? "More than one model fits \"" : "No model fits \"") + want + "\".\n" + list);
+        } else if (offered.get(hit) == current) {
+            addNote(current.label + " is already in use.");
+        } else if (!modelOnPhone(offered.get(hit))) {
+            addNote(offered.get(hit).label + " is not on this phone yet. /model alone opens the list, where it can be downloaded.\n" + list);
+        } else {
+            switchModel(offered.get(hit));
+        }
+    }
+
+    /** Every file of the model is here, by size: what the model list calls "On this phone" (ModelPicker). */
+    private boolean modelOnPhone(ModelSpec m) {
+        try {
+            long total = ModelDownloader.loadManifest(this, m).totalBytes;
+            return total > 0 && m.bytesOnPhone(this) >= total;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Chats run on {@code m} from now on: the model list's choice, and /model with a name. */
+    private void switchModel(ModelSpec m) {
+        // Nothing is lost by switching: the chat is kept under Chats and the other model stays on the phone.
+        // The new model starts a chat of its own: answers are shown under the name of the model in use.
+        saveChat();
+        clearChat();
+        ModelSpec.select(this, m);
+        EngineBridge.reset();
+        recreate();
+    }
+
+    /** /fast and /exact: the Fast Mode switch in Settings, which starts a new chat when it changes. */
+    private void setFastMode(boolean on) {
+        if (fastModeOn() == on) {
+            addNote(on ? "Fast mode is already on." : "Exact mode is already on.");
+            return;
+        }
+        getPreferences(0).edit().putBoolean("fast_mode_q2", on).apply();
+        if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
+        applyEngineEnv(on);
+        clearChat();
+        setStatus(on ? "Fast Mode" : "Exact Mode", DOT_READY, false);
+        addNote((on ? "Fast mode is on" : "Exact mode is on") + ", and a new chat has started, as with the switch in Settings."
+                + (ModelSpec.current(this).isQwen4() ? "" : " " + ModelSpec.current(this).label + " has one mode only; this is for Qwen4."));
+    }
+
+    /** /tools: the list as the model's system message has it, and the shell setting. */
+    private String toolsNote() {
+        if (!getPreferences(0).getBoolean(AgentTools.PREF, true)) {
+            return "Phone tools are off in Settings, so the model has no tools.\n" + shellNote(ShellTool.mode(this));
+        }
+        String block = toolBlock();
+        int at = block.indexOf(AgentTools.LIST_HEAD);
+        return "The model's tools now:\n" + (at < 0 ? block : block.substring(at + AgentTools.LIST_HEAD.length()))
+                + "\n\n" + shellNote(ShellTool.mode(this))
+                + (canvasMode ? "\nWith Canvas on, a request for a page is sent without the tools." : "");
+    }
+
+    private String shellNote(String mode) {
+        String line = ShellCore.OFF.equals(mode) ? "Shell: off. The model is not told about the shell, and a call is refused."
+                : ShellCore.AUTO.equals(mode) ? "Shell: auto. The model's commands run without asking. They run as this app, "
+                        + "which can read its own files, the Google, Slack and Outlook connections among them."
+                : shellAlways ? "Shell: ask, and you chose Always: in this chat the model's commands run without asking."
+                : "Shell: ask. Each command the model wants to run is shown to you first.";
+        return line + " /sh or ! runs your own command in any mode."
+                + (getPreferences(0).getBoolean(AgentTools.PREF, true) ? "" : " Phone tools are off in Settings, so the model has no tools at all.");
+    }
+
+    /** /shell: shows the setting, or sets it to off, ask or auto. */
+    private void slashShell(String want) {
+        if (want.isEmpty()) {
+            addNote(shellNote(ShellTool.mode(this)) + "\nChange it with /shell off, /shell ask or /shell auto.");
+            return;
+        }
+        if (!ShellCore.isMode(want)) {
+            addNote("Usage: /shell off, /shell ask or /shell auto.\n" + shellNote(ShellTool.mode(this)));
+            return;
+        }
+        ShellTool.setMode(this, want);
+        shellAlways = false;   // a mode chosen now replaces an Always from earlier in the chat
+        syncShellLine();
+        addNote(shellNote(ShellTool.mode(this)));
+    }
+
+    /**
+     * The shell setting changed inside a chat: its system message gains or loses the shell line, the last of the
+     * tool list, so the model's list matches the setting from the next message on and the chat is kept. The engine
+     * reads the chat again once after that (its saved start no longer matches). A chat without the tool list (tools
+     * off, or begun as a Canvas chat) is left as it is.
+     */
+    private void syncShellLine() {
+        JSONObject sys = history.optJSONObject(0);
+        if (sys == null || !"system".equals(sys.optString("role"))) return;
+        String text = sys.optString("content");
+        boolean has = text.endsWith(ShellCore.TOOL_LINES), want = ShellTool.offered(this);
+        if (has == want || !text.contains(AgentTools.LIST_HEAD)) return;
+        try {
+            sys.put("content", want ? text + ShellCore.TOOL_LINES : text.substring(0, text.length() - ShellCore.TOOL_LINES.length()));
+        } catch (JSONException ignored) {
+        }
+        saveChat();
+    }
+
+    /** /stats: the last reply as measured, and how much of the prompt the chat takes (ChatContext's estimate). */
+    private String statsNote() {
+        StringBuilder sb = new StringBuilder();
+        if (lastDecodeTokPerSec > 0) {
+            sb.append(String.format(java.util.Locale.US, "Last reply: %d tokens at %.1f tokens a second (%s)", lastReplyTokens,
+                    lastDecodeTokPerSec, FriendlyStats.wordsLine(lastDecodeTokPerSec)));
+            if (lastFirstWordSecs > 0) sb.append(String.format(java.util.Locale.US, ", first word after %.1f s", lastFirstWordSecs));
+            sb.append(".");
+        } else {
+            sb.append("No reply has been measured yet since the app started.");
+        }
+        int used = 0;
+        for (int i = 0; i < history.length(); i++) {
+            JSONObject m = history.optJSONObject(i);
+            if (m != null) used += ChatContext.estimate(m);
+        }
+        int budget = EngineSetup.promptBudget(canvasMode ? CANVAS_REPLY_TOKENS : CHAT_REPLY_TOKENS);
+        sb.append("\nThis chat: about ").append(used).append(" of ").append(budget).append(" prompt tokens (an estimate from its length).");
+        if (used > budget) sb.append(" It is longer than the model's memory, so only its newest part is sent.");
+        int heat = thermalStatus();
+        sb.append("\n").append(modeLabel()).append(" · PSS ").append(Debug.getPss() / 1024).append(" MB");
+        if (heat >= 0) sb.append(" · phone is ").append(FriendlyStats.heat(heat).label);
+        return sb.toString();
+    }
+
+    /** /copy: the last reply as the chat shows it, to the clipboard. */
+    private void copyLastReply() {
+        for (int i = bubbles.length() - 1; i >= 0; i--) {
+            JSONObject b = bubbles.optJSONObject(i);
+            if (b == null || !"assistant".equals(b.optString("role")) || b.optString("text").trim().isEmpty()) continue;
+            android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            clip.setPrimaryClip(android.content.ClipData.newPlainText("LocalFrontier reply", b.optString("text")));
+            Toast.makeText(this, "Reply copied.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        addNote("There is no reply to copy yet.");
     }
 
     /** The saved chats, newest first: tap one to open it, hold one to delete it. */
@@ -7344,6 +8127,28 @@ public final class ChatActivity extends Activity implements FaceStage {
             dayRow.setOnClickListener(v -> Premium.show(this));
         }
 
+        // The shell tool: off, ask before each of the model's commands, or run them unasked. Chosen here and kept on
+        // Save, like the switches above; /shell in the message box sets the same.
+        final String[] shellPick = {ShellTool.mode(this)};
+        final LinearLayout shellRow = addSettingsActionRow(toolsCard, "Shell commands",
+                "The model can run commands in the phone's shell, as this app (never root). Needs Phone tools on. "
+                        + "Your own commands: /sh or ! in the message box",
+                ShellTool.label(shellPick[0]), Color.WHITE, true);
+        shellRow.setOnClickListener(v -> {
+            final String[] modes = {ShellCore.OFF, ShellCore.ASK, ShellCore.AUTO};
+            String[] rows = {"Off: the model has no shell", "Ask first: each command is shown to you before it runs",
+                    "Run without asking: the model reads web pages and mail, and a command can read this app's files"};
+            new AlertDialog.Builder(this)
+                    .setTitle("Shell commands")
+                    .setSingleChoiceItems(rows, java.util.Arrays.asList(modes).indexOf(shellPick[0]), (d, w) -> {
+                        shellPick[0] = modes[w];
+                        setRowBadge(shellRow, ShellTool.label(modes[w]));
+                        d.dismiss();
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        });
+
         if (SlackConnection.OFFERED) {
             slackRow = addSettingsActionRow(linkCard, "Slack",
                     "Search messages; send only after your tap. Needs Phone tools on",
@@ -8025,6 +8830,12 @@ public final class ChatActivity extends Activity implements FaceStage {
             if (roomTalk != null) roomTalk.refresh();
             if (faceToFace != null) faceToFace.refresh();
             if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
+            // The shell setting keeps the chat too: its tool list gains or loses the one line (syncShellLine).
+            if (!shellPick[0].equals(ShellTool.mode(this))) {
+                ShellTool.setMode(this, shellPick[0]);
+                shellAlways = false;
+                if (!chatChanged) syncShellLine();
+            }
             // A new cache size keeps the chat: the engine reloads with it on the next turn.
             if (cacheChanged && !chatChanged) applyEngineEnv(fastMode);
             if (chatChanged) {
@@ -8160,6 +8971,9 @@ public final class ChatActivity extends Activity implements FaceStage {
         if (roomAnswer != null) EngineBridge.cancel(roomAnswer.run);
         EngineBridge.cancel(chatRun);
         EngineBridge.stop();
+        ShellCore.Cancel running = shellCancel;
+        if (running != null) running.cancel();
+        if (shellDialog != null) shellDialog.dismiss();
         worker.shutdown();
         if (canvasWebView != null) {
             canvasWebView.stopLoading();

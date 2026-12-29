@@ -76,19 +76,28 @@ final class AgentTools {
 
     static String systemBlock(Date now, boolean webSearch, String phoneLines, boolean gmail, boolean calendar, boolean drive,
                               boolean outlook, boolean slack, boolean pendant) {
-        return systemBlock(now, webSearch, phoneLines, gmail, calendar, drive, outlook, slack, pendant, false);
+        return systemBlock(now, webSearch, phoneLines, gmail, calendar, drive, outlook, slack, pendant, false, false);
     }
 
     /** {@code calls}: this is a phone, in a private chat, so the list gains call_contact. */
     static String systemBlock(Date now, boolean webSearch, String phoneLines, boolean gmail, boolean calendar, boolean drive,
                               boolean outlook, boolean slack, boolean pendant, boolean calls) {
+        return systemBlock(now, webSearch, phoneLines, gmail, calendar, drive, outlook, slack, pendant, calls, false);
+    }
+
+    /**
+     * {@code shell}: the shell tool is not switched off (ShellCore.OFF), so the list gains shell. Its line is the
+     * last one: ChatActivity adds or takes out exactly that line when /shell changes the setting inside a chat.
+     */
+    static String systemBlock(Date now, boolean webSearch, String phoneLines, boolean gmail, boolean calendar, boolean drive,
+                              boolean outlook, boolean slack, boolean pendant, boolean calls, boolean shell) {
         SimpleDateFormat day = new SimpleDateFormat("EEEE yyyy-MM-dd", Locale.US);
         SimpleDateFormat time = new SimpleDateFormat("HH:mm", Locale.US);
         return "Today is " + day.format(now) + ", the time is " + time.format(now) + ". "
                 + "Use a tool only when the request needs one.\n"
                 + "To use a tool, reply only with a call like this:\n"
                 + "<tool_call>\n<function=set_timer>\n<parameter=minutes>\n10\n</parameter>\n</function>\n</tool_call>\n"
-                + "Tools and their parameters:\n"
+                + LIST_HEAD
                 + "set_timer: minutes\n"
                 + "set_alarm: time (HH:MM)\n"
                 + "add_event: title, start (YYYY-MM-DD HH:MM), minutes (optional)\n"
@@ -107,8 +116,12 @@ final class AgentTools {
                 + (drive ? DriveCore.TOOL_LINES : "")
                 + (outlook ? OutlookCore.TOOL_LINES : "")
                 + (pendant ? PendantHIDCore.TOOL_LINES : "")
-                + (phoneLines == null ? "" : phoneLines);
+                + (phoneLines == null ? "" : phoneLines)
+                + (shell ? ShellCore.TOOL_LINES : "");
     }
+
+    /** The head of the tool list in the system text; what follows it is the list (/tools shows it). */
+    static final String LIST_HEAD = "Tools and their parameters:\n";
 
     static final class Call {
         final String name;
@@ -165,8 +178,10 @@ final class AgentTools {
             while (p.find()) args.put(p.group(1), p.group(2).trim());
             if (args.isEmpty()) looseArgs(realName(m.group(1), m.group(2)), m.group(2), args);
             else openTail(m.group(2), args);
+            String name = realName(m.group(1), m.group(2));
+            if (name.equals(ShellCore.TOOL)) shellArgs(m.group(2), m.end() > m.end(2), args);
             spans.add(new int[]{m.start(), m.end()});
-            found.add(new Call(realName(m.group(1), m.group(2)), args));
+            found.add(new Call(name, args));
         }
         // "<tool_call> open_app: Calculator </tool_call>": the tool list's own "name: arguments" line, written as the call
         // (Qwen4 on the Fold8, 18 Dec 2026). The value goes on as "_raw", for the tool to read as its main argument.
@@ -176,6 +191,7 @@ final class AgentTools {
             Map<String, String> args = new LinkedHashMap<>();
             String v = plain.group(2) == null ? "" : plain.group(2).trim();
             if (!v.isEmpty()) args.put("_raw", v.length() > 200 ? v.substring(0, 200) : v);
+            if (plain.group(1).equals(ShellCore.TOOL)) shellArgs(v, true, args);
             int at = 0;
             while (at < spans.size() && spans.get(at)[0] < plain.start()) at++;
             spans.add(at, new int[]{plain.start(), plain.end()});
@@ -189,6 +205,7 @@ final class AgentTools {
             while (p.find()) args.put(p.group(1), p.group(2).trim());
             if (args.isEmpty()) looseArgs(eq.group(1), eq.group(2), args);
             else openTail(eq.group(2), args);
+            if (eq.group(1).equals(ShellCore.TOOL)) shellArgs(eq.group(2), eq.end() > eq.end(2), args);
             int at = 0;
             while (at < spans.size() && spans.get(at)[0] < eq.start()) at++;
             spans.add(at, new int[]{eq.start(), eq.end()});
@@ -201,6 +218,11 @@ final class AgentTools {
             if (!TAG_TOOLS.contains(tag.group(1)) || quotedExample(reply, tag.start()) || overlaps(spans, tag.start(), tag.end())) continue;
             Map<String, String> args = new LinkedHashMap<>();
             looseArgs(tag.group(1), tag.group(2), args);
+            if (tag.group(1).equals(ShellCore.TOOL)) {
+                shellArgs(tag.group(2), tag.end() > tag.end(2), args);
+                // "<shell>" is also a word someone may write: with no command in it, it is text.
+                if (!args.containsKey("command")) continue;
+            }
             int at = 0;
             while (at < spans.size() && spans.get(at)[0] < tag.start()) at++;
             spans.add(at, new int[]{tag.start(), tag.end()});
@@ -242,21 +264,95 @@ final class AgentTools {
         if (!lead.isEmpty() && quotedExample(reply, m.end(1))) return null;
         Map<String, String> args = new LinkedHashMap<>();
         jsonArgs(m.group(2), m.group(3), args);
+        if (m.group(2).equals(ShellCore.TOOL)) shellArgs(m.group(3), true, args);
         List<Call> calls = new ArrayList<>();
         calls.add(new Call(m.group(2), args));
         return new Parsed(lead, calls);
     }
 
+    private static final Pattern SHELL_PARAM = Pattern.compile("<parameter=(?:command|cmd)>");
+    private static final Pattern SHELL_TAG = Pattern.compile("<(command|cmd)>");
+
+    /**
+     * The shell tool's command, read whole or not at all. The loose readers above stop a value at the first "<" or
+     * at a quote inside a JSON string and keep 200 characters of what they cannot read: fine for a search query, but
+     * half a command is another command ("cat a < b" would run "cat a", "rm -r x/tmp" cut short would run "rm -r x").
+     * So: the text between <parameter=command> and </parameter>, "<" and line breaks included; a JSON string with
+     * its escapes; <command>...</command>; or the bare text of the call. A value left open counts only when the call
+     * itself was closed after it ({@code closed}): one that runs to the end of the reply may have been cut by the
+     * reply limit, and then there is no "command" and the chat asks the model for the call again.
+     */
+    static void shellArgs(String body, boolean closed, Map<String, String> args) {
+        String command = null;
+        Matcher p = SHELL_PARAM.matcher(body);
+        Matcher t = SHELL_TAG.matcher(body);
+        if (p.find()) {
+            int end = body.indexOf("</parameter>", p.end());
+            int next = body.indexOf("<parameter=", p.end());
+            if (end >= 0) command = body.substring(p.end(), end);
+            else if (closed) command = body.substring(p.end(), next < 0 ? body.length() : next);
+        } else if (body.trim().startsWith("{") || body.trim().startsWith("\"")) {
+            command = jsonString(body, "command");
+            if (command == null) command = jsonString(body, "cmd");
+        } else if (t.find()) {
+            int end = body.indexOf("</" + t.group(1) + ">", t.end());
+            if (end >= 0) command = body.substring(t.end(), end);
+            else if (closed) command = body.substring(t.end());
+        } else if (closed && !body.contains("<parameter")) {
+            command = INNER.matcher(body).replaceAll("");
+        }
+        args.remove("_raw");
+        args.remove("cmd");
+        if (command == null || command.trim().isEmpty()) args.remove("command");
+        else args.put("command", command.trim());
+    }
+
+    /** The JSON string after "key": with its escapes read, or null when it is not there or does not end. */
+    static String jsonString(String json, String key) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"").matcher(json);
+        if (!m.find()) return null;
+        StringBuilder out = new StringBuilder();
+        for (int i = m.end(); i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (c == '"') return out.toString();
+            if (c != '\\' || i + 1 >= json.length()) {
+                out.append(c);
+                continue;
+            }
+            char e = json.charAt(++i);
+            switch (e) {
+                case 'n': out.append('\n'); break;
+                case 't': out.append('\t'); break;
+                case 'r': out.append('\r'); break;
+                case 'b': out.append('\b'); break;
+                case 'f': out.append('\f'); break;
+                case 'u':
+                    try {
+                        out.append((char) Integer.parseInt(json.substring(i + 1, i + 5), 16));
+                        i += 4;
+                    } catch (RuntimeException bad) {
+                        out.append("\\u");
+                    }
+                    break;
+                default: out.append(e);   // \" \\ \/
+            }
+        }
+        return null;
+    }
+
     private static final Pattern NAME_TAG = Pattern.compile(
             "(?:<tool_call>\\s*)?<([a-z_]+)>(.*?)(?:</\\1>(?:\\s*</tool(?:_call)?>)?|</tool(?:_call)?>|</function>|\\z)", Pattern.DOTALL);
     private static final Pattern TAG_PAIR = Pattern.compile("<([A-Za-z_]+)>\\s*(.*?)\\s*</\\1>", Pattern.DOTALL);
-    /** Tool names that may be written as a tag. Each has an underscore, so plain words in angle brackets never match. */
+    /**
+     * Tool names that may be written as a tag. Each has an underscore, so plain words in angle brackets never match;
+     * shell is the one without, and it runs only with a command in it and as the end of the reply, like any call.
+     */
     private static final Set<String> TAG_TOOLS = new HashSet<>(java.util.Arrays.asList(
             "set_timer", "set_alarm", "add_event", "send_message", "save_note", "search_notes", "web_search", "market_quote",
             "where_am_i", "call_contact", "gmail_search", "gmail_read", "calendar_events", "calendar_read", "drive_search", "drive_read",
             "outlook_search", "outlook_read", "outlook_calendar", "slack_search", "slack_read", "slack_send", "phone_control", "open_app",
             "open_url",
-            "read_screen", "tap_visual", "long_press"));
+            "read_screen", "tap_visual", "long_press", ShellCore.TOOL));
 
     private static final Pattern INNER = Pattern.compile("^\\s*<?function=([A-Za-z_]+)>");
 
@@ -712,6 +808,8 @@ final class AgentTools {
                     return Result.refused("Outlook is not connected. Connect it in Settings first");
                 // Waits for the sensors, so it runs off the main thread too (ChatActivity, FaceToFaceClient).
                 case "where_am_i": return Result.refused("the sensors are not available right now");
+                // The shell asks the person first and runs off the main thread: ChatActivity.runShellCalls.
+                case ShellCore.TOOL: return Result.refused("the shell is not available here");
                 // The model reads this and calls again by the right name (ChatActivity: twice at most).
                 default: return new Result("Not done: there is no tool " + c.name + ". Call one of your tools by its own "
                         + "name, in the form <function=NAME>.", "⚠️ Not done: the model asked for a tool that does not exist (" + c.name + ")", true);

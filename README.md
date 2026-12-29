@@ -165,6 +165,20 @@ No server and no cloud calls: the language models, speech recognition and spoken
 - **On-device tools (`AgentTools`):** the model can set a timer or an alarm, add a calendar event, write a text
   message, and save or search notes. Each action opens in the phone's own app for you to confirm; notes stay on the
   phone.
+- **Shell (`ShellCore`, `ShellTool`):** the model has a `shell` tool that runs one `/system/bin/sh` command line and
+  reads what it printed, several in a row if it needs them (at most 8 for one message). A command runs as the app's
+  own Android user, never root: toybox tools, `/proc`, `getprop`, `pm`/`am`/`dumpsys` as far as an app may, the
+  network, and the app's own files. It starts in a `workspace` folder in the app's files, stops after 20 s (the model
+  may ask for up to 120 s) and Stop ends it. Settings, **Shell commands**, has three modes: **Off**, **Ask first**
+  (the default: every command is shown to you with Run, Always and Don't run) and **Run without asking**. The
+  reason for asking: the model reads text it did not write (web results, mail), and the app's own files hold your
+  Google, Slack and Outlook connections. The tool's line adds about 100 tokens to the prompt by the app's own
+  estimate (not counted with the tokenizer).
+- **Commands in the message box (`SlashCommands`):** `/help` lists them: `/new`, `/stop`, `/model [name]`, `/fast`,
+  `/exact`, `/canvas [on|off]`, `/tools`, `/shell [off|ask|auto]`, `/sh <command>`, `/stats`, `/copy`, `/settings`,
+  `/version`. `!ls -la` is short for `/sh ls -la`: your own command runs without a question, its output shows in the
+  chat, and the model sees it with your next message. A line that starts with `/` and is no command (a path, say)
+  is sent to the model as it is. While you type `/`, the commands that fit are listed above the box.
 
 ---
 
@@ -241,6 +255,8 @@ The 4-bit weights are a speed setting: answers can differ from the 8-bit path. S
 | `app/src/main/java/com/thinkoff/tensorfold/ChatActivity.java` | Chat screen, streaming text, Stop, New chat, settings |
 | `app/src/main/java/com/thinkoff/tensorfold/EngineBridge.java` | Java side of the engine bridge |
 | `app/src/main/java/com/thinkoff/tensorfold/AgentTools.java` | On-device tools: timer, alarm, calendar event, text message, notes |
+| `app/src/main/java/com/thinkoff/tensorfold/ShellCore.java`, `ShellTool.java` | The shell tool: runs a command with a time limit and Stop, cuts and cleans its output; the workspace folder and the Off / Ask / Auto setting |
+| `app/src/main/java/com/thinkoff/tensorfold/SlashCommands.java` | The commands typed in the message box: names, aliases, parsing, the list shown while typing |
 | `app/src/main/java/com/thinkoff/tensorfold/RichText.java` | Reply formatting: syntax-coloured code blocks, inline code, bold |
 | `app/src/main/java/com/thinkoff/tensorfold/ModelDownloader.java`, `DownloadService.java` | In-app model download: pinned revision, SHA-256 per file, resume, retries, Wi-Fi only by default, foreground service |
 | `app/src/main/java/com/thinkoff/tensorfold/DraftHeadBuilder.java` | Builds the draft head file on the phone after the download (port of the engine's `requant_mtp_nvfp4.py`, byte-identical output) |
@@ -248,7 +264,7 @@ The 4-bit weights are a speed setting: answers can differ from the 8-bit path. S
 | `app/src/main/java/com/thinkoff/tensorfold/SpeechLoop.java`, `SpeechText.java` | Hands-free voice: on-device recognition, speech output in chunks as tokens arrive |
 | `app/src/main/cpp/chat_jni.c` | JNI bridge to the engine's C interface |
 | `scripts/build-native.sh` | Builds the engine library from a pinned engine checkout, and the JNI library |
-| `scripts/test-voice-text.sh`, `tests/` | Host-side tests: speech text splitting, reply styling, the starters, Canvas share names, the plain-words stats line, the first-run answers |
+| `scripts/test-voice-text.sh`, `tests/` | Host-side tests: speech text splitting, reply styling, the starters, Canvas share names, the plain-words stats line, the first-run answers, the shell tool, the typed commands, the tool-call parser |
 | `engine-pin.json` | Exact engine repository, branch and commit this app is built against |
 
 ---
