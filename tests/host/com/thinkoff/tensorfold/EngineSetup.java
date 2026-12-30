@@ -4,7 +4,7 @@ import android.content.Context;
 
 /** ConnectServerTest's stand-in: keeps what the engine would have been told. */
 final class EngineSetup {
-    static final int MAX_CTX = 4096, REPLY_ROOM = 2048;
+    static final int MAX_CTX = 32768, REPLY_ROOM = 2048, MAX_REPLY = 3072;
     static volatile int limit;
 
     static String modelPath(Context c) { return System.getProperty("java.io.tmpdir"); }
@@ -12,5 +12,5 @@ final class EngineSetup {
     static boolean fastModeOn(Context c) { return true; }
     static void apply(Context c, boolean fastMode, int maxTokens) { limit = maxTokens; }
     /** As in the app. */
-    static int promptBudget(int replyTokens) { return Math.min(1792, MAX_CTX - Math.min(replyTokens, REPLY_ROOM)) - 64; }
+    static int promptBudget(int replyTokens) { return Math.min(30720, MAX_CTX - Math.min(replyTokens, REPLY_ROOM)) - 64; }
 }

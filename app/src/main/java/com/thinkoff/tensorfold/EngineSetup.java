@@ -197,17 +197,19 @@ final class EngineSetup {
      * for up to MAX_CTX tokens and the engine writes at most what is left after the prompt (ctx_room in
      * vk_android_chat.zig); before it the cap was 2048, and a Canvas page that thought out loud was cut off at 2048
      * (S26, 14 Dec 2026). The prompt still gets room as if the reply were REPLY_ROOM, so a long chat is trimmed the
-     * same as before and a short prompt leaves the reply more room. On the S26 Ultra the bench's peak PSS was
-     * 5,415,595 KB with a 4096-token session against 5,488,030 KB with 2048 (13 Dec 2026, logs read). Speed with the
-     * larger session is not measured yet.
+     * same as before and a short prompt leaves the reply more room. Raised to 32768 (30 Dec 2026, engine
+     * freya/s26u-app32: TF_VK_MAX_CTX clamp and stepped_ids lifted to 131072). The dense 32k CLI run on the
+     * S26 Ultra measured rss ~1600 MB engine-only, swap 130 MB, prefill 27.25 t/s (31,812 tok), so a 32k
+     * session fits; the old 4096 bench peak PSS (5,415,595 KB vs 5,488,030 KB at 2048, 13 Dec 2026) no longer
+     * describes the session size.
      */
     // The engine refuses a reply limit over 2048 (VK_CHAT_ERROR InvalidSteps), so Canvas asks for 2048: with 4096 every
     // Canvas message failed with "Engine error" on the Fold8 (16 Dec 2026, CLI run with the same settings).
     // Since then the engine takes any limit up to the session (vk_android_chat.zig) and stops when the session is full.
     // 3072: Qwen4's Tetris in Exact mode was cut at 2048 inside its last touch handler (RedMagic, 22 Dec 2026).
-    static final int MAX_CTX = 4096, REPLY_ROOM = 2048, MAX_REPLY = 3072;
+    static final int MAX_CTX = 32768, REPLY_ROOM = 2048, MAX_REPLY = 3072;
     /** The longest prompt the app sends, whatever the session has room for: a longer one only makes the wait longer. */
-    private static final int PROMPT_CAP = 1792;
+    private static final int PROMPT_CAP = 30720; // MAX_CTX - REPLY_ROOM - 64
 
     /** Prompt tokens that fit next to a reply of this length (at most REPLY_ROOM counted); 64 spare for the template. */
     static int promptBudget(int replyTokens) {
