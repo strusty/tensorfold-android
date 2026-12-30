@@ -5298,10 +5298,12 @@ public final class ChatActivity extends Activity implements FaceStage {
                 if (turnNotesAt < 0) turnNotesAt = history.length();
                 android.util.Log.i("TensorFold", "the request may need one of the phone's tools: the form of a call goes with it");
             }
-            // The chat's first message holds the day and time it began; a chat opened again next day needs today's. Also a
-            // question about the surroundings with Canvas on.
-            turnNow = (tools || environmentAsk || gmailWords != null) && turnHistoryMark > 0
-                    ? BridgesCore.nowLine(new java.util.Date(), java.util.TimeZone.getDefault()) : "";
+            // No "[App: it is now ...]" line inside the user message. It was added so a chat opened again next
+            // day would carry today's date, but with the line present the model answers the *previous* assistant
+            // turn instead of the new message (30 Dec 2026: the same "well supposedly we did an update" message
+            // got the greeting reply verbatim, twice). The current time already rides in the refreshed system
+            // prompt's Body line, so the line is redundant here. turnNotes / turnHint still inject below.
+            turnNow = "";
             if (!turnNow.isEmpty() && turnNotesAt < 0) turnNotesAt = history.length();
             // A message saved by a send whose generation never ran (the app died mid-turn) sits bare at the end
             // of the history; sending the same message again must not append a second copy. A history holding
