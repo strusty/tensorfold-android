@@ -5453,10 +5453,14 @@ public final class ChatActivity extends Activity implements FaceStage {
             String cur = sys0.optString("content");
             if (!cur.startsWith(LuxeSeed.SEED)) return;
             String tail = cur.substring(LuxeSeed.SEED.length());
-            // Everything the app appended after the legacy tail (personal line, model-list instructions, the tool block
-            // that starts "Today is ...") is kept: it begins right after LuxeSeed.TAIL, which ends the part owned here.
-            int after = tail.indexOf(LuxeSeed.TAIL);
-            String rest = after >= 0 ? tail.substring(after + LuxeSeed.TAIL.length()) : "";
+            // Everything the app appended after the tail (personal line, model-list instructions, the tool block
+            // that starts "Today is ...") is kept: it begins right after the tail, which ends the part owned here.
+            // Chats written by older builds carry the legacy tail instead; accept either.
+            int afterNew = tail.indexOf(LuxeSeed.TAIL);
+            int afterOld = tail.indexOf(LuxeSeed.LEGACY_TAIL);
+            int after = afterNew >= 0 && (afterOld < 0 || afterNew <= afterOld) ? afterNew : afterOld;
+            int tailLen = after == afterNew ? LuxeSeed.TAIL.length() : LuxeSeed.LEGACY_TAIL.length();
+            String rest = after >= 0 ? tail.substring(after + tailLen) : "";
             // A chat whose first message was written by a build that dropped the tool block has none: restore it.
             if (withTools && !rest.contains(AgentTools.LIST_HEAD)) rest = rest + "\n" + toolBlock();
             String fresh = LuxeSeed.SEED + "\n" + Senses.lineCached(this) + " " + Affect.clause(Affect.from(Senses.snapCached())) + LuxeSeed.TAIL + rest;
