@@ -5303,10 +5303,24 @@ public final class ChatActivity extends Activity implements FaceStage {
             turnNow = (tools || environmentAsk || gmailWords != null) && turnHistoryMark > 0
                     ? BridgesCore.nowLine(new java.util.Date(), java.util.TimeZone.getDefault()) : "";
             if (!turnNow.isEmpty() && turnNotesAt < 0) turnNotesAt = history.length();
-            history.put(new JSONObject().put("role", "user").put("content", sketchWhat != null ? prompt + Sketch.rulesFor(ModelSpec.current(this).id)
-                    : ranBefore + (htmlCanvas && !canvasChat && !environmentAsk && gmailWords == null && !CanvasCore.isRemark(prompt)
-                    ? prompt + CANVAS_TURN : prompt)));
-            bubbles.put(new JSONObject().put("role", "user").put("text", prompt));
+            // A message saved by a send whose generation never ran (the app died mid-turn) sits bare at the end
+            // of the history; sending the same message again must not append a second copy. A history holding
+            // the same question twice locks the model into repeating its canned reply (30 Dec 2026: three copies
+            // of "there's no weather I'm laying in my bed" -> "I'm here, looking. What are you doing?" thrice).
+            // Keep the existing entry and let generate() inject the time line into it.
+            JSONObject lastEntry = history.length() > 0 ? history.optJSONObject(history.length() - 1) : null;
+            String lastContent = lastEntry != null ? lastEntry.optString("content") : "";
+            int nl = lastContent.indexOf('\n');
+            String lastBare = (nl >= 0 && lastContent.startsWith("[App: ")) ? lastContent.substring(nl + 1) : lastContent;
+            boolean dupOfLast = lastEntry != null && "user".equals(lastEntry.optString("role")) && lastBare.equals(prompt);
+            if (!dupOfLast) {
+                history.put(new JSONObject().put("role", "user").put("content", sketchWhat != null ? prompt + Sketch.rulesFor(ModelSpec.current(this).id)
+                        : ranBefore + (htmlCanvas && !canvasChat && !environmentAsk && gmailWords == null && !CanvasCore.isRemark(prompt)
+                        ? prompt + CANVAS_TURN : prompt)));
+                bubbles.put(new JSONObject().put("role", "user").put("text", prompt));
+            } else if (turnNotesAt >= 0) {
+                turnNotesAt = history.length() - 1;   // the would-be new slot is the existing entry
+            }
         } catch (JSONException e) {
             setStatus("Message could not be encoded", DOT_ERROR, false);
             return;
